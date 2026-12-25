@@ -1,0 +1,95 @@
+name: Promote stable
+
+# Stable always points at an already-built and verified testing digest.
+
+on:
+  schedule:
+    - cron: "0 6 * * 0" # Sundays 06:00 UTC
+  workflow_dispatch: {}
+
+env:
+  IMAGE_NAME: ghcr.io/celsomiranda/dakota-iscte
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  promote:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      # cosign (via go-containerregistry) reads ~/.docker/config.json
+      # for registry credentials, same as build.yml's own login step —
+      # skopeo below is passed explicit --creds instead, so it doesn't
+      # depend on this file.
+      - name: Log in to GHCR (docker CLI, for cosign)
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | \
+            docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Resolve :testing digest
+        id: candidate
+        run: |
+          digest="$(skopeo inspect --no-tags \
+            --creds "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" \
+            "docker://${IMAGE_NAME}:testing" | jq -r .Digest)"
+          if [ -z "$digest" ] || [ "$digest" = "null" ]; then
+            echo "ERROR: could not resolve :testing digest for ${IMAGE_NAME}" >&2
+            exit 1
+          fi
+          echo "digest=${digest}" >> "$GITHUB_OUTPUT"
+
+      # Sanity check before anything gets promoted to the tag a real
+      # machine tracks — this repo has no hardware test suite, so a
+      # valid cosign signature (checked against the committed
+      # cosign.pub, same key build.yml signs with) is the one gate
+      # promotion has.
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@d7543c93d881b35a8faa02e8e3605f69b7a1ce62 # v3
+
+      - name: Verify :testing signature
+        run: |
+          cosign verify --key cosign.pub --insecure-ignore-tlog=true \
+            "${IMAGE_NAME}@${{ steps.candidate.outputs.digest }}"
+
+      - name: Compare against current :stable
+        id: compare
+        run: |
+          stable_digest=""
+          if skopeo inspect --no-tags \
+              --creds "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" \
+              "docker://${IMAGE_NAME}:stable" > /dev/null 2>&1; then
+            stable_digest="$(skopeo inspect --no-tags \
+              --creds "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" \
+              "docker://${IMAGE_NAME}:stable" | jq -r .Digest)"
+          fi
+          if [ "$stable_digest" = "${{ steps.candidate.outputs.digest }}" ]; then
+            echo "should_promote=false" >> "$GITHUB_OUTPUT"
+            echo ":stable already points at ${stable_digest} — nothing to promote"
+          else
+            echo "should_promote=true" >> "$GITHUB_OUTPUT"
+            echo ":testing (${{ steps.candidate.outputs.digest }}) differs from :stable (${stable_digest:-not found}) — promoting"
+          fi
+
+      # Server-side retag: layers never leave the registry, and
+      # --preserve-digests means :stable ends up pointing at exactly
+      # the digest that was just verified above, not a re-encoded copy.
+      - name: Promote :testing to :stable
+        if: steps.compare.outputs.should_promote == 'true'
+        run: |
+          skopeo copy --preserve-digests \
+            --src-creds "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" \
+            --dest-creds "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" \
+            "docker://${IMAGE_NAME}@${{ steps.candidate.outputs.digest }}" \
+            "docker://${IMAGE_NAME}:stable"
+
+          promoted="$(skopeo inspect --no-tags \
+            --creds "${{ github.actor }}:${{ secrets.GITHUB_TOKEN }}" \
+            "docker://${IMAGE_NAME}:stable" | jq -r .Digest)"
+          if [ "$promoted" != "${{ steps.candidate.outputs.digest }}" ]; then
+            echo "ERROR: :stable points at ${promoted}, expected ${{ steps.candidate.outputs.digest }}" >&2
+            exit 1
+          fi
+          echo "Promoted ${IMAGE_NAME}:stable -> ${promoted}"

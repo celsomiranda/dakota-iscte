@@ -1,0 +1,83 @@
+name: Build and publish
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    - cron: "0 13 * * *"
+  workflow_dispatch: {}
+
+env:
+  IMAGE_NAME: ghcr.io/celsomiranda/dakota-iscte
+
+concurrency:
+  group: build-${{ github.ref_name }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Build standard Dakota image
+        run: podman build --pull=always --file Containerfile --tag "${IMAGE_NAME}:testing" .
+
+      - name: Log in to GHCR
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s\n' "$GHCR_TOKEN" | podman login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          printf '%s\n' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+
+      - name: Push testing image
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        id: push
+        run: |
+          podman push --digestfile "$RUNNER_TEMP/push-digest" "${IMAGE_NAME}:testing"
+          echo "digest=$(cat "$RUNNER_TEMP/push-digest")" >> "$GITHUB_OUTPUT"
+
+      - name: Install Cosign
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        uses: sigstore/cosign-installer@d7543c93d881b35a8faa02e8e3605f69b7a1ce62 # v3
+
+      - name: Sign testing digest
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.SIGNING_SECRET }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: cosign sign -y --key env://COSIGN_PRIVATE_KEY --tlog-upload=false "${IMAGE_NAME}@${IMAGE_DIGEST}"
+
+      - name: Setup Syft
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        id: syft
+        uses: anchore/sbom-action/download-syft@e22c389904149dbc22b58101806040fa8d37a610 # v0.24
+
+      - name: Generate SBOM
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+          SYFT: ${{ steps.syft.outputs.cmd }}
+        run: |
+          "$SYFT" scan "registry:${IMAGE_NAME}@${IMAGE_DIGEST}" \
+            -o "spdx-json=$RUNNER_TEMP/sbom.spdx.json"
+
+      - name: Attest SBOM
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        env:
+          COSIGN_PRIVATE_KEY: ${{ secrets.SIGNING_SECRET }}
+          COSIGN_PASSWORD: ${{ secrets.COSIGN_PASSWORD }}
+          IMAGE_DIGEST: ${{ steps.push.outputs.digest }}
+        run: |
+          cosign attest -y \
+            --predicate "$RUNNER_TEMP/sbom.spdx.json" \
+            --type spdxjson \
+            --key env://COSIGN_PRIVATE_KEY \
+            --tlog-upload=false \
+            "${IMAGE_NAME}@${IMAGE_DIGEST}"
