@@ -28,7 +28,25 @@ jobs:
         run: ./check-upstream.sh --verify
 
       - name: Build standard Dakota image
-        run: podman build --pull=always --file Containerfile --tag "${IMAGE_NAME}:testing" .
+        id: image
+        run: |
+          version="$(date -u +%Y%m%d)"
+          podman build --pull=always --file Containerfile \
+            --build-arg ISCTE_BUILD_VERSION="$version" --tag "${IMAGE_NAME}:testing" .
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Verify image build version
+        env:
+          BUILD_VERSION: ${{ steps.image.outputs.version }}
+        run: |
+          image="${IMAGE_NAME}:testing"
+          label_version="$(podman image inspect --format '{{ index .Labels "org.opencontainers.image.version" }}' "$image")"
+          os_version="$(podman run --rm --pull=never "$image" sh -c '. /etc/os-release; printf "%s\n" "$IMAGE_VERSION"')"
+          if [ "$label_version" != "$BUILD_VERSION" ] || [ "$os_version" != "$BUILD_VERSION" ]; then
+            printf 'Expected build version %s; OCI label=%s, /etc/os-release IMAGE_VERSION=%s\n' \
+              "$BUILD_VERSION" "$label_version" "$os_version" >&2
+            exit 1
+          fi
 
       - name: Lint bootc image
         run: podman run --rm --privileged --pull=never "${IMAGE_NAME}:testing" bootc container lint

@@ -61,6 +61,15 @@ the `globalprotectcallback` URI scheme must resolve through GIO to
 and attest its SBOM. [Promote stable](./.github/workflows/promote-stable.yml)
 verifies the signature before copying that exact digest to `:stable`.
 
+GNOME Settings (**System → About → OS Build**) and `bootc status` show the
+Dakota ISCTE build date in UTC (`YYYYMMDD`). The upstream Dakota release is
+still recorded in `VERSION_ID` in `/etc/os-release`. For a local build, pass
+the same date format:
+
+```sh
+podman build --pull=always --build-arg ISCTE_BUILD_VERSION="$(date -u +%Y%m%d)" -t dakota-iscte:local .
+```
+
 Before enabling publication, configure `SIGNING_SECRET` and `COSIGN_PASSWORD`
 in GitHub Actions and add the corresponding public key as `cosign.pub` at the
 repository root. Never commit the private key.

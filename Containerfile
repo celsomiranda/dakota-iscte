@@ -130,3 +130,14 @@ RUN set -eux; \
       desktop-file-validate /usr/share/applications/gpgui.desktop; \
     fi; \
     rm -f /tmp/gpclient-callback-help.txt
+
+# GNOME shows IMAGE_VERSION as OS Build; leave Dakota's VERSION_ID intact.
+ARG ISCTE_BUILD_VERSION
+RUN set -eu; \
+    case "${ISCTE_BUILD_VERSION:-}" in \
+      [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]) ;; \
+      *) echo 'Set ISCTE_BUILD_VERSION to the UTC build date (YYYYMMDD)' >&2; exit 1 ;; \
+    esac; \
+    sed -i '/^IMAGE_VERSION=/d' /usr/lib/os-release; \
+    printf '\nIMAGE_VERSION="%s"\n' "$ISCTE_BUILD_VERSION" >> /usr/lib/os-release
+LABEL org.opencontainers.image.version="${ISCTE_BUILD_VERSION}"
