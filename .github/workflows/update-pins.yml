@@ -1,0 +1,143 @@
+name: Update plugin pins
+
+# Daily: detect a new GlobalProtect SAML plugin release, open (or refresh) a
+# pull request that moves every pin together, and build it. Runs before the
+# daily image build in build.yml.
+
+on:
+  schedule:
+    - cron: "0 12 * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: read
+
+concurrency:
+  group: update-pins
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write # push the update branch
+      pull-requests: write # open and close update pull requests
+      actions: write # dispatch build.yml on the update branch
+    env:
+      BASE_BRANCH: ${{ github.event.repository.default_branch }}
+      BRANCH_PREFIX: update/gpclient-
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+
+      - name: Detect new release and update pins
+        id: pins
+        run: ./check-upstream.sh --apply
+
+      - name: Verify updated pins
+        if: steps.pins.outputs.update_available == 'true'
+        run: ./check-upstream.sh --verify
+
+      - name: Push update branch
+        if: steps.pins.outputs.update_available == 'true'
+        id: branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CURRENT: ${{ steps.pins.outputs.current }}
+          LATEST: ${{ steps.pins.outputs.latest }}
+        run: |
+          branch="${BRANCH_PREFIX}${LATEST}"
+          echo "name=${branch}" >> "$GITHUB_OUTPUT"
+          # A maintainer closing the pull request without merging declines
+          # this release; do not reopen it every day.
+          closed="$(gh pr list --head "$branch" --base "$BASE_BRANCH" --state closed \
+            --json number --jq '.[0].number // empty')"
+          if [ -n "$closed" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+            echo "${LATEST} was declined in #${closed}; skipping" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git switch -c "$branch"
+          git commit -am "chore(deps): update GlobalProtect SAML plugin to ${LATEST}" \
+            -m "Moves GPCLIENT_REF from ${CURRENT} to ${LATEST} with the GPCLIENT_COMMIT, sdbus and Rust pins that release declares."
+          # Re-push only when the pins differ from the existing branch, so an
+          # open pull request is not rebuilt or reset every day.
+          if git fetch --depth 1 origin "refs/heads/${branch}" 2>/dev/null &&
+             git diff --quiet FETCH_HEAD HEAD -- Containerfile; then
+            echo "pushed=false" >> "$GITHUB_OUTPUT"
+            echo "${branch} already carries these pins"
+          else
+            git push --force origin "HEAD:refs/heads/${branch}"
+            echo "pushed=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Open or update pull request
+        if: steps.pins.outputs.update_available == 'true' && steps.branch.outputs.skip != 'true'
+        id: pr
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.branch.outputs.name }}
+          CURRENT: ${{ steps.pins.outputs.current }}
+          LATEST: ${{ steps.pins.outputs.latest }}
+          COMMIT: ${{ steps.pins.outputs.commit }}
+          RUST_IMAGE: ${{ steps.pins.outputs.rust_image }}
+          SDBUS_VERSION: ${{ steps.pins.outputs.sdbus_version }}
+          SUBMODULE: ${{ steps.pins.outputs.submodule }}
+        run: |
+          upstream=https://github.com/WMP/GlobalProtect-SAML-NetworkManager
+          body="$RUNNER_TEMP/pr-body.md"
+          cat > "$body" <<EOF
+          New upstream release of the GlobalProtect SAML NetworkManager plugin.
+
+          | Pin | Value |
+          | --- | --- |
+          | \`GPCLIENT_REF\` | \`${CURRENT}\` → \`${LATEST}\` |
+          | \`GPCLIENT_COMMIT\` | \`${COMMIT}\` |
+          | \`RUST_IMAGE\` | \`${RUST_IMAGE}\` |
+          | \`SDBUS_VERSION\` | \`${SDBUS_VERSION}\` |
+          | GlobalProtect-openconnect submodule | \`${SUBMODULE}\` |
+
+          - Release notes: ${upstream}/releases/tag/${LATEST}
+          - Changes: ${upstream}/compare/${CURRENT}...${LATEST}
+
+          The *Build and publish* workflow is dispatched on this branch: it
+          verifies the pins, builds the image, runs \`bootc container lint\`
+          and validates plugin dependencies and the SAML callback handler.
+
+          Before merging, review the upstream changes and confirm
+          \`FDSDK_IMAGE\` still matches Dakota's freedesktop-sdk junction.
+          EOF
+          number="$(gh pr list --head "$BRANCH" --base "$BASE_BRANCH" --state open \
+            --json number --jq '.[0].number // empty')"
+          if [ -n "$number" ]; then
+            gh pr edit "$number" --body-file "$body"
+          else
+            gh pr create --base "$BASE_BRANCH" --head "$BRANCH" \
+              --title "chore(deps): update GlobalProtect SAML plugin to ${LATEST}" \
+              --body-file "$body"
+            number="$(gh pr view "$BRANCH" --json number --jq .number)"
+          fi
+          echo "number=${number}" >> "$GITHUB_OUTPUT"
+
+          # Close pull requests for releases this one supersedes.
+          gh pr list --base "$BASE_BRANCH" --state open --json number,headRefName \
+            --jq ".[] | select(.headRefName | startswith(\"${BRANCH_PREFIX}\")) |
+                  select(.headRefName != \"${BRANCH}\") | .number" |
+          while read -r old; do
+            gh pr close "$old" --delete-branch --comment "Superseded by #${number}."
+          done
+
+      # Pull requests opened with GITHUB_TOKEN do not start pull_request runs
+      # on their own; workflow_dispatch does.
+      - name: Build update branch
+        if: steps.branch.outputs.pushed == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ steps.branch.outputs.name }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          gh workflow run build.yml --ref "$BRANCH"
+          echo "Dispatched build.yml on ${BRANCH} for #${PR_NUMBER}" >> "$GITHUB_STEP_SUMMARY"

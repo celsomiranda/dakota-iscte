@@ -26,10 +26,38 @@ When Dakota moves to a new freedesktop-sdk release (its
 `elements/freedesktop-sdk.bst` junction), bump `FDSDK_IMAGE` with it. The last
 build step fails if any plugin library no longer resolves in the base image.
 
+## Plugin updates
+
+[check-upstream.sh](./check-upstream.sh) tracks the plugin's semver release
+tags. Each release declares its own dependencies: `rpm/sources` pins
+python-sdbus and the vendored GlobalProtect-openconnect submodule's
+`rust-toolchain.toml` pins the Rust channel.
+
+- `./check-upstream.sh` reports the pinned and latest releases.
+- `./check-upstream.sh --verify` fails unless `GPCLIENT_REF` still resolves to
+  `GPCLIENT_COMMIT` and `SDBUS_VERSION`, `SDBUS_SHA256` and `RUST_IMAGE` match
+  what that release declares.
+- `./check-upstream.sh --apply` moves all of those pins to the latest release
+  together.
+
+[Update plugin pins](./.github/workflows/update-pins.yml) runs daily before
+the image build. On a new release it pushes `update/gpclient-<tag>`, opens or
+refreshes a pull request, closes pull requests for older releases, and
+dispatches the image build on that branch. Closing an update pull request
+without merging declines that release. Pull requests opened with
+`GITHUB_TOKEN` do not start `pull_request` runs on their own, which is why the
+build is dispatched; enable **Settings → Actions → General → Allow GitHub
+Actions to create and approve pull requests** so the workflow can open them.
+
 ## Image publication
 
-[Build and publish](./.github/workflows/build.yml) builds one image. Pull
-requests only build; runs on `main` can publish `:testing`, sign its digest,
+[Build and publish](./.github/workflows/build.yml) builds one image. Every run
+verifies the plugin pins, runs `bootc container lint`, and runs
+[tests/validate-image.sh](./tests/validate-image.sh) in the built image: the
+NetworkManager descriptor targets and every plugin library must resolve, and
+the `globalprotectcallback` URI scheme must resolve through GIO to
+`gpclient launch-gui`. Pull requests and update branches only build; runs on
+`main` can publish `:testing`, sign its digest,
 and attest its SBOM. [Promote stable](./.github/workflows/promote-stable.yml)
 verifies the signature before copying that exact digest to `:stable`.
 

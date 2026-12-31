@@ -24,8 +24,19 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
+      - name: Verify plugin pins against the upstream release
+        run: ./check-upstream.sh --verify
+
       - name: Build standard Dakota image
         run: podman build --pull=always --file Containerfile --tag "${IMAGE_NAME}:testing" .
+
+      - name: Lint bootc image
+        run: podman run --rm --privileged --pull=never "${IMAGE_NAME}:testing" bootc container lint
+
+      - name: Validate plugin dependencies and SAML callback
+        run: |
+          podman run --rm --pull=never --volume "$PWD/tests:/tests:ro" \
+            "${IMAGE_NAME}:testing" bash /tests/validate-image.sh
 
       - name: Log in to GHCR
         if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
